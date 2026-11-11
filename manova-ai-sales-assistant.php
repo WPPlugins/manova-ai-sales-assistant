@@ -3,7 +3,7 @@
  * Plugin Name:       Manova AI Sales Assistant
  * Plugin URI:        https://manova.ir/sales-assistant
  * Description:       Connects your WooCommerce store to the Manova AI sales and support assistant: installs the chat widget, keeps products, prices and stock in sync, lets customers track their orders and pay for products right in the chat.
- * Version:           1.3.1
+ * Version:           1.4.1
  * Requires at least: 6.3
  * Requires PHP:      7.4
  * Author:            Manova
@@ -17,7 +17,7 @@
 
 defined('ABSPATH') || exit;
 
-define('MANOVA_VERSION', '1.3.1');
+define('MANOVA_VERSION', '1.4.1');
 define('MANOVA_FILE', __FILE__);
 if (!defined('MANOVA_URL')) define('MANOVA_URL', 'https://manova.ir');
 
@@ -27,6 +27,8 @@ if (!defined('MANOVA_URL')) define('MANOVA_URL', 'https://manova.ir');
  * - prints the chat widget on every page of the site;
  * - sends the products (a full sync in batches through WP-Cron, then every change as it happens);
  * - answers Manova's signed "where is this order?" question, only when the order number and the buyer's mobile match;
+ * - (only if the shop owner turns it on) tells Manova who a logged-in customer is, with a short-lived signed token, so the
+ *   support team sees their name and the customer can ask for their orders without typing a mobile number;
  * - turns a payment card from the chat into a pending order the customer pays on this shop's own checkout, and tells
  *   Manova when it is paid.
  */
@@ -51,6 +53,14 @@ final class Manova_Plugin
         add_action('admin_post_manova_connect', array(__CLASS__, 'handle_connect'));
         add_action('admin_post_manova_resync', array(__CLASS__, 'handle_resync'));
         add_action('admin_post_manova_widget', array(__CLASS__, 'handle_widget'));
+        add_action('admin_post_manova_identity', array(__CLASS__, 'handle_identity'));
+        add_action('admin_init', array(__CLASS__, 'privacy_policy_text'));
+        // The logged-in customer's identity: a no-cache AJAX endpoint (never printed into a page that a cache could share),
+        // and a small "someone is logged in" cookie so anonymous visitors never cost the shop a request.
+        add_action('wp_ajax_manova_identity', array(__CLASS__, 'identity_token'));
+        add_action('wp_ajax_nopriv_manova_identity', array(__CLASS__, 'identity_token'));
+        add_action('init', array(__CLASS__, 'login_hint'));
+        add_action('clear_auth_cookie', array(__CLASS__, 'clear_login_hint'));
         add_action('admin_post_manova_disconnect', array(__CLASS__, 'handle_disconnect'));
         add_action('rest_api_init', array(__CLASS__, 'routes'));
         add_action('woocommerce_order_status_changed', array(__CLASS__, 'payment_changed'), 10, 3);
@@ -77,7 +87,7 @@ final class Manova_Plugin
     public static function settings()
     {
         $s = get_option(self::OPTION, array());
-        return wp_parse_args(is_array($s) ? $s : array(), array('key' => '', 'public_key' => '', 'bot_name' => '', 'widget' => true,
+        return wp_parse_args(is_array($s) ? $s : array(), array('key' => '', 'public_key' => '', 'bot_name' => '', 'widget' => true, 'identity' => false,
             'connected_at' => 0, 'panel_url' => '', 'widget_url' => '', 'orders' => true, 'products' => 0, 'last_error' => '', 'last_sync' => 0,
             'reported' => ''));
     }
@@ -429,11 +439,19 @@ final class Manova_Plugin
         $data = self::signed($request);
         if ($data === null) return new WP_REST_Response(array('error' => 'unauthorized'), 401);
         $number = self::digits(isset($data['number']) ? $data['number'] : '');
-        $phone = substr(self::digits(isset($data['phone']) ? $data['phone'] : ''), -10);
-        if ($number === '' || strlen($phone) !== 10) return new WP_REST_Response(array('found' => false), 404);
-
-        $order = self::find_order($number);
-        if (!$order || !self::phone_matches($order, $phone)) return new WP_REST_Response(array('found' => false), 404);
+        $user_id = isset($data['userId']) ? (int) $data['userId'] : 0;
+        if ($user_id > 0) {
+            // A customer Manova has proven (through this site's own signed token) is looking at their own account: no mobile number
+            // needed, the order must belong to that account, and no number means their latest order. Only while the owner allows it.
+            if (!self::identity_on()) return new WP_REST_Response(array('found' => false), 404);
+            $order = self::member_order($user_id, $number);
+            if (!$order) return new WP_REST_Response(array('found' => false), 404);
+        } else {
+            $phone = substr(self::digits(isset($data['phone']) ? $data['phone'] : ''), -10);
+            if ($number === '' || strlen($phone) !== 10) return new WP_REST_Response(array('found' => false), 404);
+            $order = self::find_order($number);
+            if (!$order || !self::phone_matches($order, $phone)) return new WP_REST_Response(array('found' => false), 404);
+        }
         $created = $order->get_date_created();
         $items = array();
         foreach ($order->get_items() as $item) $items[] = array('name' => $item->get_name(), 'qty' => (int) $item->get_quantity());
@@ -445,6 +463,17 @@ final class Manova_Plugin
             'items' => $items, 'shipping' => $order->get_shipping_method(), 'tracking' => self::tracking($order),
             'url' => $order->get_view_order_url());
         return array('found' => true, 'order' => apply_filters('manova_order_answer', $answer, $order));
+    }
+
+    /** An order of this customer account: the one with that number, or (no number) their most recent. */
+    private static function member_order($user_id, $number)
+    {
+        if ($number !== '') {
+            $order = self::find_order($number);
+            return $order && (int) $order->get_customer_id() === (int) $user_id ? $order : null;
+        }
+        $orders = wc_get_orders(array('customer_id' => (int) $user_id, 'limit' => 1, 'orderby' => 'date', 'order' => 'DESC', 'type' => 'shop_order'));
+        return $orders && $orders[0] instanceof WC_Order ? $orders[0] : null;
     }
 
     /** By the number the customer sees: the order id, or a custom number from a sequential-numbers plugin. */
@@ -583,6 +612,115 @@ final class Manova_Plugin
             'body' => wp_json_encode(array('reference' => $reference, 'order' => self::payment_answer($order)))));
     }
 
+    /* ---------- Logged-in customers (off unless the shop owner turns it on) ---------- */
+
+    private static function identity_on()
+    {
+        $s = self::settings();
+        return !empty($s['identity']) && self::connected() && self::secret() !== '';
+    }
+
+    /** The store's id in the connection key ("mnv_<store>_<secret>"). */
+    private static function store_ref()
+    {
+        $parts = explode('_', self::settings()['key']);
+        return count($parts) === 3 ? $parts[1] : '';
+    }
+
+    private static function b64url($raw)
+    {
+        // Base64url of a signed token's parts, not obfuscation.
+        return rtrim(strtr(base64_encode($raw), '+/', '-_'), '='); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions.obfuscation_base64_encode
+    }
+
+    /**
+     * A token for Manova saying who the logged-in customer is: `v1.<claims>.<signature>`. The signature is an HMAC with a key
+     * derived from the store secret, so the secret itself is never used for it and never leaves the site, and Manova rejects a
+     * token that is expired, from another store, or already used from another browser. It lives ten minutes.
+     */
+    private static function identity_for(WP_User $user)
+    {
+        $phone = '';
+        foreach (array('billing_phone', 'billing_mobile', 'mobile', 'phone') as $meta) {
+            $value = get_user_meta($user->ID, $meta, true);
+            if (is_scalar($value) && self::digits($value) !== '') { $phone = self::digits($value); break; }
+        }
+        $name = trim(trim((string) get_user_meta($user->ID, 'billing_first_name', true)) . ' ' . trim((string) get_user_meta($user->ID, 'billing_last_name', true)));
+        if ($name === '') $name = (string) $user->display_name;
+        $claims = apply_filters('manova_identity_claims', array(
+            'uid' => (string) $user->ID,
+            'name' => function_exists('mb_substr') ? mb_substr($name, 0, 80) : substr($name, 0, 80),
+            'email' => (string) $user->user_email,
+            'phone' => $phone,
+        ), $user);
+        if (!is_array($claims) || empty($claims['uid'])) return null;
+        // The filter may adjust what is told about the customer, never who signs it, when, or for how long.
+        $now = time();
+        $claims = array_merge($claims, array('sid' => self::store_ref(), 'iat' => $now, 'exp' => $now + 10 * MINUTE_IN_SECONDS, 'jti' => wp_generate_password(20, false, false)));
+        $payload = self::b64url(wp_json_encode($claims, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+        $key = hash_hmac('sha256', 'manova-identity-v1', self::secret());
+        return 'v1.' . $payload . '.' . self::b64url(hash_hmac('sha256', 'v1.' . $payload, $key, true));
+    }
+
+    /**
+     * Answers the widget on this site (same origin, with the customer's own cookies): their token, or null when nobody is
+     * logged in. Never cached by the browser, a proxy or a page-cache plugin, and never part of a page's HTML.
+     */
+    public static function identity_token()
+    {
+        nocache_headers();
+        header('Cache-Control: no-store, no-cache, must-revalidate, private, max-age=0');
+        header('Vary: Cookie');
+        // DONOTCACHEPAGE is the constant page-cache plugins look for, so it cannot carry this plugin's prefix.
+        if (!defined('DONOTCACHEPAGE')) define('DONOTCACHEPAGE', true); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedConstantFound
+        $none = array('token' => null);
+        if (!self::identity_on() || !is_user_logged_in()) wp_send_json($none);
+        // Only this site's own pages may ask: a POST from the browser's own origin (cookies are not sent cross-site anyway).
+        $method = isset($_SERVER['REQUEST_METHOD']) ? sanitize_text_field(wp_unslash($_SERVER['REQUEST_METHOD'])) : '';
+        $fetch_site = isset($_SERVER['HTTP_SEC_FETCH_SITE']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_SEC_FETCH_SITE'])) : '';
+        $origin = isset($_SERVER['HTTP_ORIGIN']) ? esc_url_raw(wp_unslash($_SERVER['HTTP_ORIGIN'])) : '';
+        // The site's own address, or the address this very request was served on (a shop reachable on more than one domain).
+        $served_on = isset($_SERVER['HTTP_HOST']) ? sanitize_text_field(wp_unslash($_SERVER['HTTP_HOST'])) : '';
+        $own_hosts = array(wp_parse_url(home_url(), PHP_URL_HOST), wp_parse_url('https://' . $served_on, PHP_URL_HOST));
+        if ($method !== 'POST' || ($fetch_site !== '' && !in_array($fetch_site, array('same-origin', 'none'), true))
+            || ($origin !== '' && !in_array(wp_parse_url($origin, PHP_URL_HOST), $own_hosts, true))) wp_send_json($none);
+        $user = wp_get_current_user();
+        wp_send_json(array('token' => $user && $user->exists() ? self::identity_for($user) : null));
+    }
+
+    private static function hint_cookie($value, $expires)
+    {
+        if (headers_sent()) return;
+        setcookie('manova_li', $value, array('expires' => $expires, 'path' => COOKIEPATH ? COOKIEPATH : '/', 'domain' => COOKIE_DOMAIN ? COOKIE_DOMAIN : '',
+            'secure' => is_ssl(), 'httponly' => false, 'samesite' => 'Lax'));
+    }
+
+    /** A plain "someone is logged in" flag (no data in it) for the widget, kept in step with WordPress's own login. */
+    public static function login_hint()
+    {
+        if (!self::identity_on()) return;
+        $set = isset($_COOKIE['manova_li']) && sanitize_text_field(wp_unslash($_COOKIE['manova_li'])) === '1';
+        if (is_user_logged_in() && !$set) self::hint_cookie('1', time() + 14 * DAY_IN_SECONDS);
+        elseif (!is_user_logged_in() && $set) self::hint_cookie('', time() - DAY_IN_SECONDS);
+    }
+
+    public static function clear_login_hint()
+    {
+        if (isset($_COOKIE['manova_li'])) self::hint_cookie('', time() - DAY_IN_SECONDS);
+    }
+
+    /** Suggested text for the site's privacy policy (Settings › Privacy › Policy Guide). */
+    public static function privacy_policy_text()
+    {
+        if (!function_exists('wp_add_privacy_policy_content')) return;
+        $text = '<h2>' . esc_html__('Manova AI Sales Assistant', 'manova-ai-sales-assistant') . '</h2>'
+            . '<p>' . esc_html__('This site uses the Manova chat assistant (manova.ir). What visitors type in the chat is sent to Manova to be answered by the assistant or by our support team.', 'manova-ai-sales-assistant') . '</p>'
+            . '<p>' . esc_html__('If you are logged in and the store owner has turned on “Tell Manova who logged-in customers are”, the plugin gives the chat a short-lived signed token with your user ID, name, email address and mobile number. Manova uses it so our support team can see who they are talking to, and so you can ask about your orders without typing your mobile number. It is not used for advertising. Manova keeps it until a year after you were last seen in the chat, or until you ask the store to delete it.', 'manova-ai-sales-assistant') . '</p>'
+            . '<p>' . esc_html__('To keep a conversation going between page views, the chat stores a random visitor ID and a random device key in the visitor’s browser (local storage, not cookies). They contain no personal data.', 'manova-ai-sales-assistant') . '</p>'
+            . '<p>' . esc_html__('The plugin sets a cookie named manova_li (it only says that someone is logged in, and holds no personal data) for up to 14 days.', 'manova-ai-sales-assistant') . '</p>';
+        wp_add_privacy_policy_content('Manova AI Sales Assistant', wp_kses_post($text));
+    }
+
     /* ---------- The widget ---------- */
 
     public static function widget()
@@ -599,7 +737,10 @@ final class Manova_Plugin
     {
         if ($handle !== 'manova-widget') return $tag;
         $key = self::settings()['public_key'];
-        return str_replace(' src=', ' data-bot="' . esc_attr($key) . '" src=', $tag);
+        $attributes = ' data-bot="' . esc_attr($key) . '"';
+        // The same for every visitor (so a cached page stays correct): only where to ask, never a token or a name.
+        if (self::identity_on()) $attributes .= ' data-identity-url="' . esc_attr(wp_make_link_relative(admin_url('admin-ajax.php')) . '?action=manova_identity') . '"';
+        return str_replace(' src=', $attributes . ' src=', $tag);
     }
 
     /* ---------- Admin ---------- */
@@ -673,6 +814,13 @@ final class Manova_Plugin
     {
         self::guard('manova_widget');
         self::save(array('widget' => !empty($_POST['manova_widget']))); // phpcs:ignore WordPress.Security.NonceVerification.Missing -- checked in guard()
+        wp_safe_redirect(self::page_url(array('manova' => 'saved'))); exit;
+    }
+
+    public static function handle_identity()
+    {
+        self::guard('manova_identity');
+        self::save(array('identity' => !empty($_POST['manova_identity']))); // phpcs:ignore WordPress.Security.NonceVerification.Missing -- checked in guard()
         wp_safe_redirect(self::page_url(array('manova' => 'saved'))); exit;
     }
 
@@ -759,6 +907,11 @@ final class Manova_Plugin
                     <?php if ($s['last_error']) : ?><p class="mv-err"><?php echo esc_html(sprintf(/* translators: %s: error message. */ __('Last error: %s', 'manova-ai-sales-assistant'), $s['last_error'])); ?></p><?php endif; ?>
                     <?php self::form_start('manova_widget'); ?>
                         <label><input type="checkbox" name="manova_widget" value="1" class="mv-autosubmit" <?php checked($s['widget']); ?>> <?php esc_html_e('Show the chat widget on every page of the site', 'manova-ai-sales-assistant'); ?></label>
+                        <noscript><button class="button" type="submit"><?php esc_html_e('Save', 'manova-ai-sales-assistant'); ?></button></noscript>
+                    </form>
+                    <?php self::form_start('manova_identity'); ?>
+                        <label><input type="checkbox" name="manova_identity" value="1" class="mv-autosubmit" <?php checked($s['identity']); ?>> <?php esc_html_e('Tell Manova who logged-in customers are', 'manova-ai-sales-assistant'); ?></label>
+                        <p class="mv-muted mv-small"><?php esc_html_e('Off by default. When on, a customer who is logged in on your site is shown to your support team by name, email and mobile number, and can ask where their order is without typing their mobile number. The details travel in a short-lived signed token that only your site can make, and are kept by Manova until a year after the customer was last seen. Describe this in your privacy policy (a suggested text is in Settings › Privacy).', 'manova-ai-sales-assistant'); ?></p>
                         <noscript><button class="button" type="submit"><?php esc_html_e('Save', 'manova-ai-sales-assistant'); ?></button></noscript>
                     </form>
                     <?php if (current_user_can('update_plugins')) : ?>
