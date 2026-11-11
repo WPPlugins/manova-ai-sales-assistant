@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="880" viewBox="208 174 880 880">
+  <title>Manova</title>
+  <defs>
+    <linearGradient id="manova-orange" x1="0%" y1="0%" x2="65%" y2="100%">
+      <stop offset="0" stop-color="#FF8A00"/>
+      <stop offset="1" stop-color="#FF5A00"/>
+    </linearGradient>
+  </defs>
+  <g fill="url(#manova-orange)">
+    <path fill-rule="evenodd" d="M 474 352 H 759 C 887 352 991 459 991 593 V 639 C 991 774 893 882 759 882 H 459 C 406 882 369 902 334 930 L 283 973 C 276 979 269 982 257 982 C 234.36 982 216 963.64 216 941 V 578 C 216 453 331 352 474 352 Z M 470 504 H 737 C 791 504 835 548.77 835 604 V 666 C 835 727.30 787.10 777 728 777 H 462 C 406.22 777 361 729.10 361 670 V 613 C 361 552.80 409.80 504 470 504 Z"/>
+    <rect x="480" y="581" width="68" height="112" rx="34"/>
+    <rect x="649" y="581" width="69" height="112" rx="34.5"/>
+    <circle cx="996.5" cy="331.5" r="84.5"/>
+  </g>
+</svg>
