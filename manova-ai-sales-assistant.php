@@ -3,7 +3,7 @@
  * Plugin Name:       Manova AI Sales Assistant
  * Plugin URI:        https://manova.ir/sales-assistant
  * Description:       Connects your WooCommerce store to the Manova AI sales and support assistant: installs the chat widget, keeps products, prices and stock in sync, lets customers track their orders and pay for products right in the chat.
- * Version:           1.4.1
+ * Version:           1.6.0
  * Requires at least: 6.3
  * Requires PHP:      7.4
  * Author:            Manova
@@ -17,7 +17,7 @@
 
 defined('ABSPATH') || exit;
 
-define('MANOVA_VERSION', '1.4.1');
+define('MANOVA_VERSION', '1.6.0');
 define('MANOVA_FILE', __FILE__);
 if (!defined('MANOVA_URL')) define('MANOVA_URL', 'https://manova.ir');
 
@@ -30,7 +30,10 @@ if (!defined('MANOVA_URL')) define('MANOVA_URL', 'https://manova.ir');
  * - (only if the shop owner turns it on) tells Manova who a logged-in customer is, with a short-lived signed token, so the
  *   support team sees their name and the customer can ask for their orders without typing a mobile number;
  * - turns a payment card from the chat into a pending order the customer pays on this shop's own checkout, and tells
- *   Manova when it is paid.
+ *   Manova when it is paid;
+ * - (only if the shop owner turns on "abandoned cart reminders" in the Manova panel) adds a "text me a reminder" box to
+ *   checkout; once a visitor types a mobile number there, tells Manova what is in the cart, keeps the cart so a link can
+ *   put it back, makes a one-time coupon when Manova asks for one, and tells Manova when that order is paid.
  */
 final class Manova_Plugin
 {
@@ -64,6 +67,17 @@ final class Manova_Plugin
         add_action('admin_post_manova_disconnect', array(__CLASS__, 'handle_disconnect'));
         add_action('rest_api_init', array(__CLASS__, 'routes'));
         add_action('woocommerce_order_status_changed', array(__CLASS__, 'payment_changed'), 10, 3);
+        // Abandoned-cart reminders (off unless the owner turns them on in the Manova panel).
+        add_filter('woocommerce_checkout_fields', array(__CLASS__, 'checkout_field'));
+        add_action('woocommerce_init', array(__CLASS__, 'block_checkout_field'));
+        add_action('wp_enqueue_scripts', array(__CLASS__, 'cart_script'));
+        add_action('wp_ajax_manova_cart', array(__CLASS__, 'cart_seen'));
+        add_action('wp_ajax_nopriv_manova_cart', array(__CLASS__, 'cart_seen'));
+        add_action('wp_loaded', array(__CLASS__, 'cart_restore'), 20);
+        add_action('woocommerce_checkout_create_order', array(__CLASS__, 'cart_on_order'));
+        add_action('woocommerce_store_api_checkout_update_order_meta', array(__CLASS__, 'cart_on_order'));
+        add_action('woocommerce_checkout_create_order', array(__CLASS__, 'touch_on_order'));
+        add_action('woocommerce_store_api_checkout_update_order_meta', array(__CLASS__, 'touch_on_order'));
 
         add_action('manova_sync_batch', array(__CLASS__, 'sync_batch'));
         add_action('manova_push_queue', array(__CLASS__, 'push_queue'));
@@ -89,7 +103,7 @@ final class Manova_Plugin
         $s = get_option(self::OPTION, array());
         return wp_parse_args(is_array($s) ? $s : array(), array('key' => '', 'public_key' => '', 'bot_name' => '', 'widget' => true, 'identity' => false,
             'connected_at' => 0, 'panel_url' => '', 'widget_url' => '', 'orders' => true, 'products' => 0, 'last_error' => '', 'last_sync' => 0,
-            'reported' => ''));
+            'reported' => '', 'recovery' => false));
     }
 
     private static function save(array $changes)
@@ -149,7 +163,7 @@ final class Manova_Plugin
         self::save(array('key' => $key, 'public_key' => $field('publicKey'), 'bot_name' => $field('botName'),
             'panel_url' => self::https_url($field('panelUrl')), 'widget_url' => self::https_url($field('widgetUrl')), 'orders' => !empty($result['ordersEnabled']),
             'products' => (int) $field('products'), 'connected_at' => $s['key'] === $key && $s['connected_at'] ? $s['connected_at'] : time(), 'last_error' => '',
-            'reported' => MANOVA_VERSION));
+            'reported' => MANOVA_VERSION, 'recovery' => !empty($result['recoveryEnabled'])));
         if (!wp_next_scheduled('manova_daily_sync')) wp_schedule_event(time() + DAY_IN_SECONDS, 'daily', 'manova_daily_sync');
         return true;
     }
@@ -171,6 +185,7 @@ final class Manova_Plugin
         $connected = self::connected();
         if (get_option(self::VERSION) !== MANOVA_VERSION) {
             update_option(self::VERSION, MANOVA_VERSION);
+            self::cart_table();
             if ($connected && !wp_next_scheduled('manova_refresh')) wp_schedule_single_event(time(), 'manova_refresh');
         }
         if ($connected && !wp_next_scheduled('manova_daily_sync')) wp_schedule_event(time() + HOUR_IN_SECONDS, 'daily', 'manova_daily_sync');
@@ -401,11 +416,13 @@ final class Manova_Plugin
         register_rest_route('manova/v1', '/ping', array('methods' => 'GET', 'permission_callback' => '__return_true',
             'callback' => function () { return array('plugin' => MANOVA_VERSION, 'connected' => self::connected()); }));
         if (!class_exists('WooCommerce')) return;
-        // These three are called only by Manova's servers: the permission check is the HMAC signature made with this shop's key.
+        // These are called only by Manova's servers: the permission check is the HMAC signature made with this shop's key.
         $manova = array(__CLASS__, 'from_manova');
         register_rest_route('manova/v1', '/order', array('methods' => 'POST', 'callback' => array(__CLASS__, 'order'), 'permission_callback' => $manova));
         register_rest_route('manova/v1', '/payment-link', array('methods' => 'POST', 'callback' => array(__CLASS__, 'payment_link'), 'permission_callback' => $manova));
         register_rest_route('manova/v1', '/payment-status', array('methods' => 'POST', 'callback' => array(__CLASS__, 'payment_status'), 'permission_callback' => $manova));
+        register_rest_route('manova/v1', '/settings', array('methods' => 'POST', 'callback' => array(__CLASS__, 'remote_settings'), 'permission_callback' => $manova));
+        register_rest_route('manova/v1', '/coupon', array('methods' => 'POST', 'callback' => array(__CLASS__, 'cart_coupon'), 'permission_callback' => $manova));
     }
 
     private static function digits($value)
@@ -601,6 +618,8 @@ final class Manova_Plugin
     {
         $order = wc_get_order($order_id);
         if (!$order instanceof WC_Order || !self::connected()) return;
+        self::cart_paid($order, $to);
+        self::order_report($order, $to);
         $reference = (string) $order->get_meta('_manova_payment');
         if ($reference === '') return;
         $paid = in_array($to, wc_get_is_paid_statuses(), true);
@@ -717,8 +736,244 @@ final class Manova_Plugin
             . '<p>' . esc_html__('This site uses the Manova chat assistant (manova.ir). What visitors type in the chat is sent to Manova to be answered by the assistant or by our support team.', 'manova-ai-sales-assistant') . '</p>'
             . '<p>' . esc_html__('If you are logged in and the store owner has turned on “Tell Manova who logged-in customers are”, the plugin gives the chat a short-lived signed token with your user ID, name, email address and mobile number. Manova uses it so our support team can see who they are talking to, and so you can ask about your orders without typing your mobile number. It is not used for advertising. Manova keeps it until a year after you were last seen in the chat, or until you ask the store to delete it.', 'manova-ai-sales-assistant') . '</p>'
             . '<p>' . esc_html__('To keep a conversation going between page views, the chat stores a random visitor ID and a random device key in the visitor’s browser (local storage, not cookies). They contain no personal data.', 'manova-ai-sales-assistant') . '</p>'
-            . '<p>' . esc_html__('The plugin sets a cookie named manova_li (it only says that someone is logged in, and holds no personal data) for up to 14 days.', 'manova-ai-sales-assistant') . '</p>';
+            . '<p>' . esc_html__('If the store has turned on abandoned cart reminders, once you type your mobile number at checkout and leave the box “Text me a reminder if I don’t finish my order” ticked, the store sends your mobile number, first name and the names and total of the products in your cart to Manova. If the order is not paid, Manova texts you up to three reminders on the store’s behalf, with a link that puts the same cart back, and stops as soon as it is paid. Untick the box, or reply 11 to a reminder, and no more are sent. The cart is kept for 7 days.', 'manova-ai-sales-assistant') . '</p>'
+            . '<p>' . esc_html__('The plugin sets a cookie named manova_li (it only says that someone is logged in, and holds no personal data) for up to 14 days.', 'manova-ai-sales-assistant') . '</p>'
+            . '<p>' . esc_html__('After you use the chat, it sets a cookie named manova_touch on this site for 7 days with the conversation’s ID and the time (no personal data). If you place an order in that time, the order’s number and total are sent to Manova so the store can see which sales the assistant helped with.', 'manova-ai-sales-assistant') . '</p>';
         wp_add_privacy_policy_content('Manova AI Sales Assistant', wp_kses_post($text));
+    }
+
+    /* ---------- Abandoned cart reminders (off unless the owner turns them on in the Manova panel) ---------- */
+
+    const CART_TABLE = 'manova_carts';
+    const CART_DAYS = 7;
+
+    private static function recovery_on()
+    {
+        return self::connected() && self::settings()['recovery'] && class_exists('WooCommerce');
+    }
+
+    /** Where carts are kept so a link can put them back (dropped with the plugin; rows older than 7 days are removed). */
+    private static function cart_table()
+    {
+        global $wpdb;
+        require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+        $table = $wpdb->prefix . self::CART_TABLE;
+        dbDelta("CREATE TABLE {$table} (
+            token varchar(40) NOT NULL,
+            items longtext NOT NULL,
+            coupon varchar(40) NOT NULL DEFAULT '',
+            created datetime NOT NULL,
+            PRIMARY KEY  (token),
+            KEY created (created)
+        ) " . $wpdb->get_charset_collate() . ';');
+    }
+
+    /** Manova tells the shop right away when the owner turns reminders on or off. */
+    public static function remote_settings(WP_REST_Request $request)
+    {
+        $data = self::signed($request);
+        self::save(array('recovery' => !empty($data['recovery'])));
+        return array('ok' => true, 'recovery' => self::settings()['recovery']);
+    }
+
+    private static function cart_label()
+    {
+        return __('Text me a reminder if I don’t finish my order', 'manova-ai-sales-assistant');
+    }
+
+    /** The classic checkout: the box right under the phone number, ticked. */
+    public static function checkout_field($fields)
+    {
+        if (!self::recovery_on() || !isset($fields['billing'])) return $fields;
+        $phone = isset($fields['billing']['billing_phone']['priority']) ? (int) $fields['billing']['billing_phone']['priority'] : 100;
+        $fields['billing']['manova_sms_reminder'] = array('type' => 'checkbox', 'label' => self::cart_label(), 'required' => false,
+            'default' => 1, 'priority' => $phone + 1, 'class' => array('form-row-wide'));
+        return $fields;
+    }
+
+    /** The block checkout (WooCommerce 8.9+): the same box, in the contact section. */
+    public static function block_checkout_field()
+    {
+        if (!self::recovery_on() || !function_exists('woocommerce_register_additional_checkout_field')) return;
+        woocommerce_register_additional_checkout_field(array('id' => 'manova/sms-reminder', 'label' => self::cart_label(),
+            'location' => 'contact', 'type' => 'checkbox'));
+    }
+
+    public static function cart_script()
+    {
+        if (!self::recovery_on() || !function_exists('is_checkout') || !is_checkout() || is_wc_endpoint_url('order-received')) return;
+        wp_enqueue_script('manova-cart', plugins_url('assets/cart.js', MANOVA_FILE), array(), MANOVA_VERSION, array('in_footer' => true));
+        wp_localize_script('manova-cart', 'manovaCart', array('ajax' => admin_url('admin-ajax.php'), 'nonce' => wp_create_nonce('manova_cart')));
+    }
+
+    /** "IRT" toman, "IRR" rial, "IRHT"/"IRHR" thousands of them: the cart total in toman, or null in any other currency. */
+    private static function toman($amount)
+    {
+        $rates = array('IRT' => 1, 'IRR' => 0.1, 'IRHT' => 1000, 'IRHR' => 100);
+        $currency = function_exists('get_woocommerce_currency') ? get_woocommerce_currency() : '';
+        return isset($rates[$currency]) ? (int) round((float) $amount * $rates[$currency]) : null;
+    }
+
+    /**
+     * The checkout page's script says a mobile number was typed (and whether the box is ticked): the cart is kept under
+     * a random token, and Manova is told what is in it. The same cart keeps its token until an order is made from it.
+     */
+    public static function cart_seen()
+    {
+        check_ajax_referer('manova_cart', 'nonce');
+        if (!self::recovery_on() || !WC()->cart || WC()->cart->is_empty()) wp_send_json(array('ok' => false));
+        $phone = isset($_POST['phone']) ? self::digits(sanitize_text_field(wp_unslash($_POST['phone']))) : '';
+        if (!preg_match('/^(0098|98|0)?9\d{9}$/', $phone)) wp_send_json(array('ok' => false));
+        $consent = !empty($_POST['consent']) && sanitize_text_field(wp_unslash($_POST['consent'])) === '1';
+        $name = isset($_POST['name']) ? mb_substr(sanitize_text_field(wp_unslash($_POST['name'])), 0, 80) : '';
+
+        $token = (string) WC()->session->get('manova_cart_token');
+        if (!preg_match('/^[A-Za-z0-9]{20}$/', $token)) {
+            $token = wp_generate_password(20, false, false);
+            WC()->session->set('manova_cart_token', $token);
+        }
+        $keep = array();
+        $names = array();
+        foreach (WC()->cart->get_cart() as $line) {
+            $keep[] = array('product_id' => (int) $line['product_id'], 'variation_id' => (int) $line['variation_id'],
+                'quantity' => (int) $line['quantity'], 'variation' => isset($line['variation']) && is_array($line['variation']) ? $line['variation'] : array());
+            $product = isset($line['data']) && is_object($line['data']) ? $line['data'] : null;
+            $names[] = array('name' => $product ? self::plain($product->get_name(), 160) : '#' . (int) $line['product_id'], 'qty' => (int) $line['quantity']);
+        }
+        global $wpdb;
+        $table = $wpdb->prefix . self::CART_TABLE;
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- the plugin's own table, written on purpose.
+        $wpdb->query($wpdb->prepare("INSERT INTO {$table} (token, items, coupon, created) VALUES (%s, %s, '', %s) ON DUPLICATE KEY UPDATE items = VALUES(items)", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+            $token, wp_json_encode($keep), current_time('mysql', true)));
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $wpdb->query($wpdb->prepare("DELETE FROM {$table} WHERE created < %s", gmdate('Y-m-d H:i:s', time() - self::CART_DAYS * DAY_IN_SECONDS))); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+
+        // Only when something changed: the number, the box or the cart.
+        $report = array('token' => $token, 'phone' => $phone, 'name' => $name, 'consent' => $consent, 'items' => $names,
+            'total' => self::toman(WC()->cart->get_total('edit')), 'restoreUrl' => add_query_arg('manova_cart', $token, home_url('/')));
+        $hash = md5(wp_json_encode($report));
+        if (WC()->session->get('manova_cart_hash') !== $hash) {
+            WC()->session->set('manova_cart_hash', $hash);
+            wp_remote_post(rtrim(MANOVA_URL, '/') . '/api/v1/external/store/carts', array('timeout' => 8, 'blocking' => false,
+                'headers' => array('Authorization' => 'Bearer ' . self::settings()['key'], 'Accept' => 'application/json', 'Content-Type' => 'application/json',
+                    'User-Agent' => 'Manova-WooCommerce/' . MANOVA_VERSION),
+                'body' => wp_json_encode($report)));
+        }
+        wp_send_json(array('ok' => true));
+    }
+
+    /** The link in a reminder: the same products back in the cart (with the reminder's coupon), then checkout. */
+    public static function cart_restore()
+    {
+        if (!isset($_GET['manova_cart']) || !function_exists('WC') || is_admin() || wp_doing_ajax()) return; // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- a link from a text message; the random token is the key.
+        if (!WC()->cart && function_exists('wc_load_cart')) wc_load_cart();
+        if (!WC()->cart || !WC()->session) return;
+        $token = sanitize_text_field(wp_unslash($_GET['manova_cart'])); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+        if (!preg_match('/^[A-Za-z0-9]{20}$/', $token)) return;
+        global $wpdb;
+        $table = $wpdb->prefix . self::CART_TABLE;
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $row = $wpdb->get_row($wpdb->prepare("SELECT items, coupon FROM {$table} WHERE token = %s", $token)); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+        if (!$row) { wp_safe_redirect(wc_get_cart_url()); exit; }
+        if (WC()->session && !WC()->session->has_session()) WC()->session->set_customer_session_cookie(true);
+        WC()->cart->empty_cart();
+        $items = json_decode($row->items, true);
+        foreach (is_array($items) ? $items : array() as $item)
+            WC()->cart->add_to_cart((int) $item['product_id'], max(1, (int) $item['quantity']), (int) $item['variation_id'], is_array($item['variation']) ? $item['variation'] : array());
+        if ($row->coupon !== '' && !WC()->cart->has_discount($row->coupon)) WC()->cart->apply_coupon($row->coupon);
+        WC()->session->set('manova_cart_token', $token);
+        wp_safe_redirect(WC()->cart->is_empty() ? wc_get_cart_url() : wc_get_checkout_url());
+        exit;
+    }
+
+    /** Manova asks for the reminder's discount: one coupon per cart, for one use, ending after the owner's hours. */
+    public static function cart_coupon(WP_REST_Request $request)
+    {
+        $data = self::signed($request);
+        $token = isset($data['token']) ? (string) $data['token'] : '';
+        $percent = isset($data['percent']) ? (int) $data['percent'] : 0;
+        $hours = isset($data['hours']) ? (int) $data['hours'] : 0;
+        if (!preg_match('/^[A-Za-z0-9]{20}$/', $token) || $percent < 1 || $percent > 90 || $hours < 1 || $hours > 720)
+            return new WP_REST_Response(array('error' => 'bad_request'), 400);
+        global $wpdb;
+        $table = $wpdb->prefix . self::CART_TABLE;
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $row = $wpdb->get_row($wpdb->prepare("SELECT coupon FROM {$table} WHERE token = %s", $token)); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+        if (!$row) return new WP_REST_Response(array('error' => 'not_found'), 404);
+        if ($row->coupon !== '') return array('code' => $row->coupon);
+        $code = 'MNV-' . strtoupper(wp_generate_password(6, false, false));
+        $coupon = new WC_Coupon();
+        $coupon->set_code($code);
+        $coupon->set_discount_type('percent');
+        $coupon->set_amount($percent);
+        $coupon->set_usage_limit(1);
+        $coupon->set_date_expires(time() + $hours * HOUR_IN_SECONDS);
+        $coupon->set_description(__('Made by Manova for an abandoned cart reminder.', 'manova-ai-sales-assistant'));
+        $coupon->save();
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+        $wpdb->update($table, array('coupon' => $code), array('token' => $token));
+        return array('code' => $code);
+    }
+
+    /** The order made from this cart remembers its token; the next cart gets a new one. */
+    public static function cart_on_order($order)
+    {
+        if (!$order instanceof WC_Order || !WC()->session) return;
+        $token = (string) WC()->session->get('manova_cart_token');
+        if (!preg_match('/^[A-Za-z0-9]{20}$/', $token)) return;
+        $order->update_meta_data('_manova_cart', $token);
+        if (!doing_action('woocommerce_checkout_create_order')) $order->save();
+        WC()->session->set('manova_cart_token', null);
+        WC()->session->set('manova_cart_hash', null);
+    }
+
+    /** Paid: Manova stops the reminders for this cart (and counts it as recovered if one went out). */
+    private static function cart_paid(WC_Order $order, $to)
+    {
+        $token = (string) $order->get_meta('_manova_cart');
+        if ($token === '' || !in_array($to, wc_get_is_paid_statuses(), true)) return;
+        wp_remote_post(rtrim(MANOVA_URL, '/') . '/api/v1/external/store/carts/ordered', array('timeout' => 8, 'blocking' => false,
+            'headers' => array('Authorization' => 'Bearer ' . self::settings()['key'], 'Accept' => 'application/json', 'Content-Type' => 'application/json',
+                'User-Agent' => 'Manova-WooCommerce/' . MANOVA_VERSION),
+            'body' => wp_json_encode(array('token' => $token, 'total' => self::toman($order->get_total('edit')), 'order' => (string) $order->get_id()))));
+    }
+
+    /* ---------- «فروش همراه با دستیار»: orders after a chat ---------- */
+
+    /**
+     * The chat leaves a cookie (manova_touch: the conversation's id, a time, and whether a product card was opened) on this
+     * site for 7 days. It is kept with the order so that, once paid, Manova can count the sale for the shop owner's report.
+     */
+    public static function touch_on_order($order)
+    {
+        if (!$order instanceof WC_Order || !self::connected() || empty($_COOKIE['manova_touch'])) return;
+        $touch = sanitize_text_field(wp_unslash($_COOKIE['manova_touch']));
+        if (!preg_match('/^[0-9a-f-]{36}\.\d{9,11}\.[cp]$/i', $touch)) return;
+        $order->update_meta_data('_manova_touch', $touch);
+        if (!doing_action('woocommerce_checkout_create_order')) $order->save();
+    }
+
+    /** Paid: tells Manova once. Refunded or cancelled after that: tells it to stop counting the order. */
+    private static function order_report(WC_Order $order, $to)
+    {
+        $touch = (string) $order->get_meta('_manova_touch');
+        $reported = (string) $order->get_meta('_manova_reported');
+        $paid = in_array($to, wc_get_is_paid_statuses(), true);
+        if ($paid && $touch !== '' && $reported === '') {
+            $body = array('order' => (string) $order->get_id(), 'number' => (string) $order->get_order_number(),
+                'total' => self::toman($order->get_total('edit')), 'status' => 'paid', 'touch' => $touch);
+        } elseif (in_array($to, array('refunded', 'cancelled'), true) && ($reported === 'paid' || $order->get_meta('_manova_cart') !== '' || $order->get_meta('_manova_payment') !== '')) {
+            $body = array('order' => (string) $order->get_id(), 'status' => 'refunded');
+        } else {
+            return;
+        }
+        if ($body['status'] === 'paid' && $body['total'] === null) return; // a currency Manova cannot read in toman
+        $order->update_meta_data('_manova_reported', $body['status']);
+        $order->save_meta_data();
+        wp_remote_post(rtrim(MANOVA_URL, '/') . '/api/v1/external/store/orders', array('timeout' => 8, 'blocking' => false,
+            'headers' => array('Authorization' => 'Bearer ' . self::settings()['key'], 'Accept' => 'application/json', 'Content-Type' => 'application/json',
+                'User-Agent' => 'Manova-WooCommerce/' . MANOVA_VERSION),
+            'body' => wp_json_encode($body)));
     }
 
     /* ---------- The widget ---------- */
