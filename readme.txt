@@ -4,7 +4,7 @@ Tags: ai chatbot, live chat, woocommerce, order tracking, customer support
 Requires at least: 6.3
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.6.0
+Stable tag: 1.7.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -40,6 +40,7 @@ This plugin connects your site to **Manova** (https://manova.ir), the service th
 
 * **Logged-in customers (only if you turn on "Tell Manova who logged-in customers are").** For a customer who is logged in, the widget asks your site (`/wp-admin/admin-ajax.php?action=manova_identity`, with the customer's own cookies, never cached) for a token. The plugin answers with a token that lives ten minutes and holds the user ID, name, email address and mobile number from the customer's account, signed with a key derived from your connection secret (the secret itself never leaves your site). The widget sends the token to `https://manova.ir/api/v1/external/widget/.../identify`. Manova keeps the name, email and mobile number until a year after the customer was last seen in the chat, or until you ask Manova to delete them. When the customer asks about their orders, Manova calls your `/wp-json/manova/v1/order` endpoint with their user ID (signed like the other calls) and the answer contains the same order details as above. A cookie named `manova_li` (no personal data; it only says someone is logged in) is set for up to 14 days while the option is on. A suggested privacy policy text is added under Settings › Privacy.
 * **Abandoned cart reminders (only if you turn them on in the Manova panel).** On the checkout page a small script (`assets/cart.js`) tells your own site (`/wp-admin/admin-ajax.php?action=manova_cart`) when a valid mobile number is typed and whether the "Text me a reminder" box is ticked. The plugin keeps the cart's products in its own table (`wp_manova_carts`, for 7 days) under a random token, and sends the mobile number, first name, product names and quantities, cart total, the box's state and a restore link to `https://manova.ir/api/v1/external/store/carts`. Manova texts the reminders from the shop owner's own Kavenegar account (`https://kavenegar.com`), never between 21:00 and 08:00. For a reminder with a discount, Manova calls your `/wp-json/manova/v1/coupon` endpoint (signed like the other calls) and the plugin makes a one-time WooCommerce coupon. When an order made from such a cart is paid, the plugin sends its cart token and total to `https://manova.ir/api/v1/external/store/carts/ordered`. When you turn reminders on or off, Manova tells your `/wp-json/manova/v1/settings` endpoint (signed). A suggested privacy policy text is added under Settings › Privacy.
+* **Customer orders in the contact file (only when the shop owner asks for it in the Manova panel).** Manova calls your `/wp-json/manova/v1/customer-orders` endpoint (signed like the other calls) with one customer's mobile number. The plugin answers with the number of that customer's paid orders, the total spent, the shop currency and the numbers, dates, totals and statuses of the latest five orders. Names, addresses and items never leave your shop.
 * **Sales with the assistant.** After a visitor uses the chat, the widget sets a cookie on your site named `manova_touch` for 7 days with the conversation's ID, the time, and whether a product card was opened from the chat (no personal data). If that visitor places an order, the plugin keeps the cookie's value with the order; once the order is paid it sends Manova (`https://manova.ir/api/v1/external/store/orders`, with your connection key) the order's ID, number and total, so the "sales with the assistant" report in your Manova panel can count it. If the order is later refunded or cancelled, it sends the order's ID again so it stops being counted.
 
 Manova privacy policy: https://manova.ir/privacy
@@ -100,6 +101,10 @@ Uncheck "Show the chat widget on every page of the site" on the plugin's setting
 4. The "Store" section of the Manova panel.
 
 == Changelog ==
+
+= 1.7.0 =
+* New: the shop owner's customer file in the Manova panel can now look up a customer's paid orders by mobile number (how many orders, how much they spent, the latest few). Only the number of orders, totals and order numbers are sent to Manova, never names, addresses or items, and only when the shop owner opens or refreshes that customer.
+* Fixed: checkout reminder box no longer fails on servers without the mbstring extension.
 
 = 1.6.0 =
 * New: the shop owner's "sales with the assistant" report in the Manova panel now includes orders placed within 7 days of chatting with the assistant or opening a product card from the chat. The chat leaves a cookie (manova_touch, no personal data) for this; the plugin keeps it with the order and, once the order is paid, sends Manova the order's number and total. Refunded and cancelled orders are taken out again.

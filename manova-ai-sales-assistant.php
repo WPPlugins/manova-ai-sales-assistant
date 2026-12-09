@@ -3,7 +3,7 @@
  * Plugin Name:       Manova AI Sales Assistant
  * Plugin URI:        https://manova.ir/sales-assistant
  * Description:       Connects your WooCommerce store to the Manova AI sales and support assistant: installs the chat widget, keeps products, prices and stock in sync, lets customers track their orders and pay for products right in the chat.
- * Version:           1.6.0
+ * Version:           1.7.0
  * Requires at least: 6.3
  * Requires PHP:      7.4
  * Author:            Manova
@@ -17,7 +17,7 @@
 
 defined('ABSPATH') || exit;
 
-define('MANOVA_VERSION', '1.6.0');
+define('MANOVA_VERSION', '1.7.0');
 define('MANOVA_FILE', __FILE__);
 if (!defined('MANOVA_URL')) define('MANOVA_URL', 'https://manova.ir');
 
@@ -419,6 +419,7 @@ final class Manova_Plugin
         // These are called only by Manova's servers: the permission check is the HMAC signature made with this shop's key.
         $manova = array(__CLASS__, 'from_manova');
         register_rest_route('manova/v1', '/order', array('methods' => 'POST', 'callback' => array(__CLASS__, 'order'), 'permission_callback' => $manova));
+        register_rest_route('manova/v1', '/customer-orders', array('methods' => 'POST', 'callback' => array(__CLASS__, 'customer_orders'), 'permission_callback' => $manova));
         register_rest_route('manova/v1', '/payment-link', array('methods' => 'POST', 'callback' => array(__CLASS__, 'payment_link'), 'permission_callback' => $manova));
         register_rest_route('manova/v1', '/payment-status', array('methods' => 'POST', 'callback' => array(__CLASS__, 'payment_status'), 'permission_callback' => $manova));
         register_rest_route('manova/v1', '/settings', array('methods' => 'POST', 'callback' => array(__CLASS__, 'remote_settings'), 'permission_callback' => $manova));
@@ -480,6 +481,33 @@ final class Manova_Plugin
             'items' => $items, 'shipping' => $order->get_shipping_method(), 'tracking' => self::tracking($order),
             'url' => $order->get_view_order_url());
         return array('found' => true, 'order' => apply_filters('manova_order_answer', $answer, $order));
+    }
+
+    /**
+     * The paid orders of one mobile number (for the shop owner's contact file in Manova): how many, how much, the latest few.
+     * Only the totals and order numbers leave the shop, never names, addresses or items.
+     */
+    public static function customer_orders(WP_REST_Request $request)
+    {
+        $data = self::signed($request);
+        if ($data === null) return new WP_REST_Response(array('error' => 'unauthorized'), 401);
+        $phone = substr(self::digits(isset($data['phone']) ? $data['phone'] : ''), -10);
+        if (strlen($phone) !== 10) return new WP_REST_Response(array('found' => false), 404);
+        $args = array('limit' => 200, 'orderby' => 'date', 'order' => 'DESC', 'type' => 'shop_order', 'status' => array('processing', 'completed'), 'return' => 'objects');
+        $hpos = class_exists('Automattic\WooCommerce\Utilities\OrderUtil') && \Automattic\WooCommerce\Utilities\OrderUtil::custom_orders_table_usage_is_enabled();
+        if ($hpos) $args['field_query'] = array(array('field' => 'billing_phone', 'value' => $phone, 'compare' => 'LIKE'));
+        else $args['meta_query'] = array(array('key' => '_billing_phone', 'value' => $phone, 'compare' => 'LIKE'));
+        $count = 0; $total = 0.0; $latest = array();
+        foreach (wc_get_orders($args) as $order) {
+            if (!($order instanceof WC_Order) || $order instanceof WC_Order_Refund || !self::phone_matches($order, $phone)) continue;
+            $count++;
+            $total += (float) $order->get_total() - (float) $order->get_total_refunded();
+            $created = $order->get_date_created();
+            if (count($latest) < 5) $latest[] = array('number' => (string) $order->get_order_number(), 'date_iso' => $created ? $created->date('c') : null,
+                'total' => (float) $order->get_total(), 'status' => $order->get_status());
+        }
+        return array('found' => $count > 0, 'count' => $count, 'total' => round($total, 2), 'currency' => get_woocommerce_currency(),
+            'lastAt' => $count && $latest[0]['date_iso'] ? $latest[0]['date_iso'] : null, 'orders' => $latest);
     }
 
     /** An order of this customer account: the one with that number, or (no number) their most recent. */
@@ -825,7 +853,8 @@ final class Manova_Plugin
         $phone = isset($_POST['phone']) ? self::digits(sanitize_text_field(wp_unslash($_POST['phone']))) : '';
         if (!preg_match('/^(0098|98|0)?9\d{9}$/', $phone)) wp_send_json(array('ok' => false));
         $consent = !empty($_POST['consent']) && sanitize_text_field(wp_unslash($_POST['consent'])) === '1';
-        $name = isset($_POST['name']) ? mb_substr(sanitize_text_field(wp_unslash($_POST['name'])), 0, 80) : '';
+        $name = isset($_POST['name']) ? sanitize_text_field(wp_unslash($_POST['name'])) : '';
+        $name = function_exists('mb_substr') ? mb_substr($name, 0, 80) : substr($name, 0, 80);
 
         $token = (string) WC()->session->get('manova_cart_token');
         if (!preg_match('/^[A-Za-z0-9]{20}$/', $token)) {
